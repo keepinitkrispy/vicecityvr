@@ -321,6 +321,7 @@ edit(activity_file, '\tprivate var psvrOutput: PsvrOutput? = null', '''    priva
                 if (psvrOutput === output && surface.isValid) viewModel.session.headsetSurface = surface
             }
         }
+        output.onGameChanged = { g -> viewModel.input.lookBehindEnabled = g.lookBehindR3 }
         try {
             psvrOutput = output
             output.show()
@@ -559,15 +560,19 @@ edit(video_renderer, '''    @Volatile var psvrView = PsvrView.FLAT''', '''    @V
     @Volatile var screenSize = 1.3f
     @Volatile var bodyYaw = 0f
     @Volatile var bodyPitch = 0f
-    @Volatile var pinnedMap = true''')
+    @Volatile var pinnedMap = true
+    /** The game profile's HUD element to pin (null: none) */
+    @Volatile var mapPin: HudPin? = null''')
 edit(video_renderer, '''                GLES30.glUniform1i(stereo.uniformLoc("u_PsvrView"), view.ordinal)''', '''                GLES30.glUniform1i(stereo.uniformLoc("u_PsvrView"), view.ordinal)
                 GLES30.glUniform2f(stereo.uniformLoc("u_Head"), headYaw, headPitch)
                 GLES30.glUniform1f(stereo.uniformLoc("u_Screen"), screenSize)
                 GLES30.glUniform2f(stereo.uniformLoc("u_Body"), bodyYaw, bodyPitch)
-                // GTA VI minimap: the frame's bottom-left (x 0-25%, y 74-100%), shown 30 x 17.5 degrees,
-                // centred 25 degrees left and 28 below straight ahead
-                GLES30.glUniform4f(stereo.uniformLoc("u_MapSrc"), 0f, 0.74f, 0.25f, 0.26f)
-                GLES30.glUniform4f(stereo.uniformLoc("u_MapAt"), 0.698f, -0.336f, if (pinnedMap) 0.524f else 0f, 0.305f)''')
+                // the game profile's pinned HUD element (width 0 = none)
+                val pin = mapPin?.takeIf { pinnedMap }
+                GLES30.glUniform4f(stereo.uniformLoc("u_MapSrc"), pin?.src?.get(0) ?: 0f, pin?.src?.get(1) ?: 0f,
+                    pin?.src?.get(2) ?: 0f, pin?.src?.get(3) ?: 0f)
+                GLES30.glUniform4f(stereo.uniformLoc("u_MapAt"), pin?.at?.get(0) ?: 0f, pin?.at?.get(1) ?: 0f,
+                    pin?.at?.get(2) ?: 0f, pin?.at?.get(3) ?: 0f)''')
 
 # Recenter the headset view from the controller (L3 + R3 held for a second): headsets without the cable remote
 # have no other button for it.
@@ -594,7 +599,7 @@ edit(input_file, '''		// After sending, so the released buttons of the menu are 
 		// Vice City VR: clicking the right stick (not aiming) turns the view to the half behind you and back
 		val r3 = state.buttons and ControllerState.BUTTON_R3 != 0U
 		val l3 = state.buttons and ControllerState.BUTTON_L3 != 0U
-		if(r3 && !r3Last && !l3 && !aimingNow)
+		if(r3 && !r3Last && !l3 && !aimingNow && lookBehindEnabled)
 			lookBehindCallback?.invoke()
 		r3Last = r3
 		val recenterHeld = state.buttons and RECENTER_COMBO == RECENTER_COMBO
@@ -617,6 +622,8 @@ edit(input_file, '''		// After sending, so the released buttons of the menu are 
 
 	/** Vice City VR: right stick clicked while not aiming: look behind / ahead */
 	var lookBehindCallback: (() -> Unit)? = null
+	/** Vice City VR: the game profile uses the right-stick click for turning around */
+	@Volatile var lookBehindEnabled = true
 	private var r3Last = false
 
 	/** Vice City VR: called when aiming (L2) starts or ends */
@@ -633,7 +640,8 @@ edit(activity_file, '''		viewModel.input.menuComboCallback = { showStreamMenu() 
 		viewModel.input.recenterCallback = { psvrUsb.recenter() }
 		viewModel.input.aimCallback = { psvrUsb.aiming = it }
 		viewModel.input.lookBehindCallback = { psvrUsb.lookBehind() }
-		viewModel.input.userStickCallback = { x, y -> psvrUsb.userStick(x, y) }''')
+		viewModel.input.userStickCallback = { x, y -> psvrUsb.userStick(x, y) }
+		viewModel.input.lookBehindEnabled = GameProfile.load(this).lookBehindR3''')
 
 # Head-driven camera turns (looking past the comfort zone): a right-stick state of its own, merged like every
 # input source (the larger deflection wins), so the real right stick still aims.
@@ -666,7 +674,7 @@ edit(input_file, '''		return controllerState or touchControllerState
 
 # The right-stick click belongs to the look-behind turn while not aiming, so the game doesn't also act on it.
 edit(input_file, '''		controllerState.also { state -> controllerStateChangedCallback?.invoke(state) }''', '''		controllerState.also { state ->
-			val sent = if(!aimingLast && state.buttons and ControllerState.BUTTON_R3 != 0U)
+			val sent = if(lookBehindEnabled && !aimingLast && state.buttons and ControllerState.BUTTON_R3 != 0U)
 				state.copy(buttons = state.buttons and ControllerState.BUTTON_R3.inv())
 			else state
 			controllerStateChangedCallback?.invoke(sent)

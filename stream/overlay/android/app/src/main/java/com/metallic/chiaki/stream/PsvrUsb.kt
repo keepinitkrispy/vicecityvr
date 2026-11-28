@@ -168,6 +168,7 @@ internal class PsvrUsb(private val context: Context, private val changed: () -> 
         // camera model: where the game camera points (same frame as the head), and its recent history
         var camYaw = 0f; var camPitch = 0f; var lastHy = 0f; var lastHp = 0f; var wasAiming = true
         var behind = 0f   // 0 or pi: which half of the sphere the head looks around
+        var game = GameProfile.load(context)
         var offYaw = 0f; var offPitch = 0f   // the player's stick corrections, kept on top of the head
         val histYaw = FloatArray(512); val histPitch = FloatArray(512); var histPos = 0
         // measuring the real camera response from the stream's motion vectors
@@ -237,11 +238,14 @@ internal class PsvrUsb(private val context: Context, private val changed: () -> 
                             camSpeed = prefs.getFloat("cam_speed", 4.0f); delayMs = prefs.getInt("cam_delay_ms", 80)
                         }
                         screenSize = prefs.getFloat("screen_size", 0.85f)
+                        game = GameProfile.load(context)
+                        if (!game.lookBehindR3) behind = 0f
                     }
                     val sx = if (lookFlip and 1 != 0) -1f else 1f
                     val sp = if (lookFlip and 2 != 0) -1f else 1f
                     if (lookBehindRequested) {
                         lookBehindRequested = false
+                        if (!game.lookBehindR3) continue
                         behind = if (behind == 0f) kotlin.math.PI.toFloat() else 0f
                         toast(if (behind == 0f) "Looking ahead" else "Looking behind")
                     }
@@ -252,11 +256,16 @@ internal class PsvrUsb(private val context: Context, private val changed: () -> 
                         toast("View leveled")
                     }
                     val headY = sx * yaw + behind; val headP = sp * (pitch - pitchZero)
+                    if (game.headMode == HeadMode.SCREEN) {                       // a big screen fixed in space
+                        stick(0f, 0f)
+                        head(sx * yaw - yawZero, headP, screenSize); body(sx * yaw - yawZero, headP)
+                        continue
+                    }
                     // how fast the game turns its camera for the player's own stick (it ignores small deflections)
                     fun rate(v: Float) = if (kotlin.math.abs(v) <= 0.15f) 0f
                         else kotlin.math.sign(v) * (kotlin.math.abs(v) - 0.15f) / 0.85f * camSpeed
                     val uy = -rate(userX); val up = -rate(userY)                    // stick right/up = camera right/up
-                    if (aiming) {                                                 // the stick has the crosshair
+                    if (aiming && game.aimWithL2) {                               // the stick has the crosshair
                         wasAiming = true
                         camYaw += uy * dtc; camPitch = (camPitch + up * dtc).coerceIn(-1.3f, 1.3f)
                         lastHy = headY; lastHp = headP

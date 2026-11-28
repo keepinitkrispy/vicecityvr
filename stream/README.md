@@ -15,3 +15,22 @@ with 99% of the picture covered, about 5 ms CPU per 1080p frame on a desktop cor
 Found on the way: FFmpeg only compiles H.264 vector export when an MPEG-video decoder is also enabled.
 
 License: this directory's changes to Momiji are AGPL-3.0 like Momiji itself.
+
+## Game profiles (any game, not only GTA)
+
+What differs between games lives in `overlay/.../stream/GameProfile.kt`; switch in the phone's **Align / Save** panel
+(**Game: ...**, saved). Built in:
+
+| Profile | Head | L2 | R3 click | Pinned HUD |
+|---|---|---|---|---|
+| GTA VI (first person) | turns the camera (right-stick input) | right stick aims, head lets go | turn around 180° | minimap, low-left |
+| Any game with a right-stick camera | turns the camera | right stick aims, head lets go | passed to the game | none |
+| Big screen (no head-aim) | looks around a screen fixed in space | passed to the game | passed to the game | none |
+
+Add a game: append a `GameProfile(...)` to `GameProfile.ALL`. A pinned HUD element is `HudPin(src, at)`:
+`src` = x, y, width, height of the element in the frame (0..1, top-left origin);
+`at` = left-edge yaw, top-edge pitch, width, height in radians from straight ahead (left/up positive).
+While a pin is shown, its corner of the picture is blacked out, so it doesn't appear twice.
+
+Status: head tracking (head-aim, screen mode, pinned HUD, measured camera speed/delay) builds and installs,
+but has not yet been verified on a headset.

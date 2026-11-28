@@ -78,6 +78,7 @@ class PsvrOutput(private val activity: Activity, display: Display, width: Int, h
         glView.preserveEGLContextOnPause = true
         renderer.psvrCalibration = calibration
         renderer.pinnedMap = prefs.getBoolean("pinned_map", true)
+        renderer.mapPin = GameProfile.load(activity).pin
         renderer.psvrView = if (prefs.getBoolean("stereo_confirmed", false)) PsvrView.STEREO else PsvrView.FLAT
         glView.setRenderer(renderer)
         glView.renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
@@ -96,6 +97,8 @@ class PsvrOutput(private val activity: Activity, display: Display, width: Int, h
         dismiss()
     }
     /** Head tracking, from any thread: the screen stays fixed in space while the head turns */
+    /** Called when the Align panel switches the game profile */
+    var onGameChanged: ((GameProfile) -> Unit)? = null
     /** Head direction from straight ahead, for the pinned minimap; any thread (drawn with the next setHead) */
     fun setBody(yaw: Float, pitch: Float) { renderer.bodyYaw = yaw; renderer.bodyPitch = pitch }
     fun setHead(yaw: Float, pitch: Float, size: Float) {
@@ -153,6 +156,11 @@ class PsvrOutput(private val activity: Activity, display: Display, width: Int, h
         row("Camera slower" to { tune("cam_speed", "Camera speed", 1f / 1.15f, 4f, 0.5f, 20f) },
             "Camera faster" to { tune("cam_speed", "Camera speed", 1.15f, 4f, 0.5f, 20f) })
         row("Delay -10 ms" to { tuneDelay(-10) }, "Delay +10 ms" to { tuneDelay(10) })
+        row("Game: ${GameProfile.load(activity).name}" to {
+            val g = GameProfile.next(activity)
+            renderer.mapPin = g.pin; glView.requestRender(); onGameChanged?.invoke(g)
+            status.text = "Game: ${g.name} (reopen this panel to see it on the button)"
+        })
         row("Pinned minimap on/off" to {
             val on = !prefs.getBoolean("pinned_map", true)
             prefs.edit().putBoolean("pinned_map", on).apply(); renderer.pinnedMap = on; glView.requestRender()
