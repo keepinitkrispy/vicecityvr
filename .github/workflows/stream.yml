@@ -135,7 +135,7 @@ jobs:
         run: |
           if [ -n "$KEYSTORE_B64" ]; then
             ( umask 077; echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore" )
-            KS="$RUNNER_TEMP/release.keystore"; ALIAS="$KEY_ALIAS"; WANT="$CERT_SHA256"
+            KS="$RUNNER_TEMP/release.keystore"; ALIAS="$KEY_ALIAS"; WANT=$(echo "$CERT_SHA256" | tr -d ": " | tr "A-F" "a-f")
             export KSPW="$KEYSTORE_PW" KPW="$KEY_PW"
             [ -n "$WANT" ] || { echo "::error::set the VCVR_CERT_SHA256 repository variable"; exit 1; }
           else
@@ -149,8 +149,9 @@ jobs:
           rm -f "$RUNNER_TEMP/release.keystore"
           # refuse an APK that is not signed with exactly the expected key, or that is debuggable
           "$BT/apksigner" verify --print-certs vicecityvr-stream.apk | tee /tmp/certs.txt
-          grep -qi "Signer #1 certificate SHA-256 digest: $WANT" /tmp/certs.txt
-          ! grep -q "Signer #2" /tmp/certs.txt
+          # every signature scheme must name exactly one certificate, and it must be the expected one (this also
+          # catches a leftover throwaway signer). apksigner's wording differs by version, so compare the digests only.
+          test "$(grep -i 'certificate SHA-256 digest' /tmp/certs.txt | awk '{print tolower($NF)}' | sort -u)" = "$WANT"
           if "$BT/aapt2" dump xmltree vicecityvr-stream.apk --file AndroidManifest.xml | grep -q 'debuggable.*=true'; then
             echo "::error::APK is debuggable"; exit 1; fi
           sha256sum vicecityvr-stream.apk | tee vicecityvr-stream.apk.sha256
