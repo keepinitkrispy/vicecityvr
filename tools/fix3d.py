@@ -4,14 +4,14 @@ import os, re, subprocess, time
 os.environ['RISH_APPLICATION_ID'] = 'com.termux'
 def sh(c): return subprocess.run(['rish', '-c', c], capture_output=True, text=True).stdout
 def dump():
-    x = sh('uiautomator dump /data/local/tmp/ui.xml >/dev/null; cat /data/local/tmp/ui.xml')
+    x = sh('uiautomator dump /data/local/tmp/ui.xml >/dev/null; cat /data/local/tmp/ui.xml; rm -f /data/local/tmp/ui.xml')   # the dump holds all on-screen text
     out = []
     for m in re.finditer(r'<node [^>]*>', x):
         n = m.group(0); g = lambda k: (re.search(k + r'="([^"]*)"', n) or [None, ''])[1]
         b = list(map(int, re.findall(r'\d+', g('bounds')))) or [0, 0, 0, 0]
         out.append(dict(t=g('text'), d=g('content-desc'), c=g('class').split('.')[-1], ch=g('checked'),
                         pkg=g('package'), x1=b[0], y1=b[1], x2=b[2], y2=b[3], x=(b[0]+b[2])//2, y=(b[1]+b[3])//2))
-    return out
+    return [a for a in out if a['pkg'] == 'com.xr.screenutil']   # taps run as shell: act only on the XR app's own nodes
 def label(a): return (a['t'] + ' ' + a['d']).strip()
 sh('am start -n "$(cmd package resolve-activity --brief com.xr.screenutil | tail -1)" >/dev/null 2>&1'); time.sleep(2.5)
 done = None; seen = []

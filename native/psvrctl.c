@@ -33,7 +33,7 @@ static int find_endpoints(int fd) {
     ssize_t n = read(fd, d, sizeof d);           // usbfs: device descriptor followed by config descriptors
     if (n < 18) return -1;
     int iface = -1;
-    for (ssize_t i = 0; i + 2 <= n && d[i] >= 2; i += d[i]) {
+    for (ssize_t i = 0; i + 3 <= n && d[i] >= 3 && i + d[i] <= n; i += d[i]) {   // whole descriptor must be inside what was read
         if (d[i + 1] == 4 && d[i] >= 9) iface = d[i + 2];                 // interface descriptor
         else if (d[i + 1] == 5 && d[i] >= 7 && iface == CONTROL_IFACE) {  // endpoint descriptor
             int addr = d[i + 2];

@@ -35,6 +35,8 @@ for f in os.listdir('build/apk/lib/arm64-v8a'):
 z.close()
 PY
 "$ZIPALIGN" -f -p 4 build/unsigned.apk build/aligned.apk
-"$APKSIGNER" sign --ks ../stream/vcvr-debug.keystore --ks-pass pass:android --key-pass pass:android --out vcvr-bridge.apk build/aligned.apk
+# Sign with this device's own key (made on first run, never in the repo); see tools/phone-key.sh.
+. ../tools/phone-key.sh
+"$APKSIGNER" sign --ks "$KS" --ks-key-alias "$KS_ALIAS" --ks-pass "pass:$KS_PW" --key-pass "pass:$KS_PW" --out vcvr-bridge.apk build/aligned.apk
 "$APKSIGNER" verify vcvr-bridge.apk
 echo "built $(pwd)/vcvr-bridge.apk ($(du -h vcvr-bridge.apk | cut -f1))"
