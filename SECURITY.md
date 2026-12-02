@@ -36,7 +36,22 @@ Then, once:
 ## 3. On the phone
 - If Termux holds a GitHub token or SSH key with write access to this repo, replace it with a fine-grained token that
   can't change workflows, or remove it.
-- psvrd now refuses requests addressed to any host except `127.0.0.1:<port>` / `localhost:<port>`, and browser requests
-  from other origins. To open the renderer from another device, start psvrd with
-  `--bind 0.0.0.0 --allow-host <phone-LAN-IP>` (and, for a page served elsewhere that uses `?ws=`, `--allow-host
-  <that page's host:port>`).
+- psvrd only answers requests addressed to `127.0.0.1:<port>` / `localhost:<port>`, refuses browser requests from other
+  sites, and refuses `/proxy` for requests another site started.
+- **LAN mode** (`--bind 0.0.0.0 --allow-host <phone-LAN-IP>`): every device on your Wi-Fi can reach psvrd, so it then
+  requires a token. psvrd prints `http://<phone-ip>:8765/?k=<token>` at start; open that once on the other device (the
+  token is then kept in a same-site cookie). A new token is made each time psvrd starts. For a page served elsewhere that
+  uses `?ws=`, also add `--allow-host <that page's host:port>`.
+
+## 4. Known limits (accepted trade-offs)
+- Any app installed on the phone can still talk to psvrd on 127.0.0.1 without a browser. The rate limits bound what it
+  can do to the wearer (one headset command per 2 s, one recenter per s, one recalibration per 5 s, remote settings
+  at most 4 changes per second in the renderer, brightness slew-limited), but it can still change settings and read the
+  pose stream. Only install apps you trust on the phone you use as the headset processor.
+- A steady head turn slower than ~3°/s that lasts longer than 30 s while the headset is worn is eventually treated as
+  gyro drift (no sensor can tell those apart without a magnetometer); recenter fixes it.
+- `?ws=` accepts any local-network address, so a hostile device on your LAN that you link the renderer to can drive the
+  view.
+- The renderer still loads onnxruntime-web from jsDelivr (pinned version, no integrity hash).
+- CI signs every branch's build with the release key (in the separate `sign` job, which runs no build code), so a test
+  build from an AI-agent branch installs over your app if you install it. Releases are only made from `main`.

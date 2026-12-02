@@ -168,6 +168,30 @@ function wsAllowed(u) {
     return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
   } catch (e) { return false; }
 }
+// Settings arriving over the socket (another page, headset buttons) are rate-limited: each key changes at most every
+// REMOTE_GAP_MS (on/off keys every second), and all remote changes together at most REMOTE_PER_S per second. Without
+// this, rapid alternating values of any visual setting (eye offsets, depth, swap, glow) flicker or shake the whole view;
+// the brightness slew limit alone only covered one of them. Local slider changes are not limited.
+const REMOTE_GAP_MS = 500, REMOTE_PER_S = 4, remoteLast = {}, remotePend = {};
+let remoteTokens = REMOTE_PER_S * 2, remoteTokT = performance.now(), remoteTimer = 0;
+const hasDef = k => Object.prototype.hasOwnProperty.call(DEF, k);
+function remoteOk(k, gap) {
+  const now = performance.now();
+  remoteTokens = Math.min(REMOTE_PER_S * 2, remoteTokens + (now - remoteTokT) / 1000 * REMOTE_PER_S); remoteTokT = now;
+  if (remoteTokens < 1 || (remoteLast[k] && now - remoteLast[k] < gap)) return false;
+  remoteTokens -= 1; remoteLast[k] = now; return true;
+}
+function remoteSet(k, v) {
+  if (!hasDef(k)) return;
+  remotePend[k] = v; flushRemote();
+}
+function flushRemote() {
+  for (const k of Object.keys(remotePend)) {
+    const discrete = SCHEMA.find(s => s[0] === k)[4] >= 1;
+    if (remoteOk(k, discrete ? 1000 : REMOTE_GAP_MS)) { const v = remotePend[k]; delete remotePend[k]; setKey(k, v); }
+  }
+  if (Object.keys(remotePend).length && !remoteTimer) remoteTimer = setTimeout(() => { remoteTimer = 0; flushRemote(); }, 250);
+}
 function wsSend(m) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); }
 function wsConnect() {
   let qp = new URLSearchParams(location.search).get('ws');
@@ -180,11 +204,14 @@ function wsConnect() {
   ws.onerror = () => {};
   ws.onmessage = ev => {
     let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
-    if (m.type === 'pose') { pose = m; poseT = performance.now(); st.imu = m.cal ? 'ok' : 'calibrating (keep still)'; st.usb = m.status; }
-    else if (m.type === 'recenter') recenter();
-    else if (m.type === 'nudge') setKey(m.key, S[m.key] + m.delta);
-    else if (m.type === 'set') setKey(m.key, m.value);
-    else if (m.type === 'preset') applyPreset(m.name);
+    if (m.type === 'pose') {
+      const ok = a => Array.isArray(a) && a.every(Number.isFinite);
+      if (!ok(m.q) || m.q.length !== 4 || !ok(m.w) || m.w.length !== 3) return;   // malformed pose would turn the view to NaN
+      pose = m; poseT = performance.now(); st.imu = m.cal ? 'ok' : 'calibrating (keep still)'; st.usb = m.status; }
+    else if (m.type === 'recenter') { if (remoteOk('recenter', 1000)) recenter(); }
+    else if (m.type === 'nudge') { const d = +m.delta; if (Number.isFinite(d) && hasDef(m.key)) remoteSet(m.key, (m.key in remotePend ? remotePend[m.key] : S[m.key]) + d); }
+    else if (m.type === 'set') remoteSet(m.key, m.value);
+    else if (m.type === 'preset') { if (remoteOk('preset', 1000)) applyPreset(m.name); }
     else if (m.type === 'hello') wsSend({ type: 'settings', S });
   };
 }

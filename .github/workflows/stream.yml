@@ -84,50 +84,27 @@ jobs:
       - name: Build APK
         env:
           VCVR_FFMPEG_DIR: ${{ github.workspace }}/ffmpeg-android
-          KEYSTORE_B64: ${{ secrets.VCVR_KEYSTORE_B64 }}
-          KEYSTORE_PW: ${{ secrets.VCVR_KEYSTORE_PW }}
-          KEY_ALIAS: ${{ secrets.VCVR_KEY_ALIAS }}
-          KEY_PW: ${{ secrets.VCVR_KEY_PW }}
-          CERT_SHA256: ${{ vars.VCVR_CERT_SHA256 }}
         run: |
-          # One fixed key, so each new build installs over the previous one. The release key lives in Actions secrets
-          # (see SECURITY.md). Until those exist the old committed debug key is used, with a warning: that key is public,
-          # so anyone can sign an APK that installs over this one.
-          if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
-            KS="$RUNNER_TEMP/release.keystore"; KSPW="$KEYSTORE_PW"; ALIAS="$KEY_ALIAS"; KPW="$KEY_PW"; WANT="$CERT_SHA256"
-            [ -n "$WANT" ] || { echo "::error::set the VCVR_CERT_SHA256 repository variable"; exit 1; }
-          else
-            echo "::warning::Signing with the PUBLIC debug key in the repo. Add the VCVR_KEYSTORE_* secrets (SECURITY.md)."
-            KS="$GITHUB_WORKSPACE/stream/vcvr-debug.keystore"; KSPW=android; ALIAS=androiddebugkey; KPW=android
-            WANT=3a076fe02088a64b1cb50c82ef7e1b8046f99fe729e17faeb599e8cc798be25d
-          fi
+          # Gradle here runs third-party code (Momiji, plugins, Maven dependencies), so the release key never comes
+          # near it: the build is signed with a throwaway key made for this run, and the "sign" job re-signs the APK
+          # with the release key in a job that runs no build code.
+          keytool -genkeypair -keystore "$RUNNER_TEMP/throwaway.keystore" -storepass throwaway -keypass throwaway \
+            -alias throwaway -keyalg RSA -keysize 2048 -validity 2 -dname CN=throwaway -noprompt
           {
             echo "sdk.dir=$ANDROID_HOME"
-            echo "chiakiKeystore=$KS"
-            echo "chiakiKeystorePW=$KSPW"
-            echo "chiakiKeyAlias=$ALIAS"
-            echo "chiakiKeyPW=$KPW"
+            echo "chiakiKeystore=$RUNNER_TEMP/throwaway.keystore"
+            echo "chiakiKeystorePW=throwaway"
+            echo "chiakiKeyAlias=throwaway"
+            echo "chiakiKeyPW=throwaway"
           } > momiji/android/local.properties
           cd momiji/android && chmod +x gradlew && ./gradlew --no-daemon assembleFdroidDebug
-          rm -f "$RUNNER_TEMP/release.keystore" local.properties
           ls -la app/build/outputs/apk/fdroid/debug/
-          # refuse to publish an APK that is not signed with the expected key, or that is debuggable
-          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          APK=$(ls app/build/outputs/apk/fdroid/debug/*.apk | head -1)
-          "$BT/apksigner" verify --print-certs "$APK" | tee /tmp/certs.txt
-          grep -qi "SHA-256 digest: $WANT" /tmp/certs.txt
-          if "$BT/aapt2" dump xmltree "$APK" --file AndroidManifest.xml | grep -q 'debuggable.*=true'; then
-            echo "::error::APK is debuggable"; exit 1; fi
-          cp "$APK" "$GITHUB_WORKSPACE/vicecityvr-stream.apk"
-          cd "$GITHUB_WORKSPACE" && sha256sum vicecityvr-stream.apk | tee vicecityvr-stream.apk.sha256
+          cp "$(ls app/build/outputs/apk/fdroid/debug/*.apk | head -1)" "$GITHUB_WORKSPACE/unsigned-stream.apk"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4
         with:
-          name: vicecityvr-stream
-          path: |
-            vicecityvr-stream.apk
-            vicecityvr-stream.apk.sha256
+          name: unsigned-stream
+          path: unsigned-stream.apk
           if-no-files-found: error
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4
@@ -139,9 +116,55 @@ jobs:
             momiji/android/app/build/outputs/logs/**
           if-no-files-found: ignore
 
+  sign:
+    # Holds the release key; runs only Android SDK tools on the built APK, never the project's build code.
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4 (for the fallback key only)
+        with: { persist-credentials: false, sparse-checkout: stream/vcvr-debug.keystore, sparse-checkout-cone-mode: false }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093   # v4
+        with: { name: unsigned-stream }
+      - name: Sign and check
+        env:
+          KEYSTORE_B64: ${{ secrets.VCVR_KEYSTORE_B64 }}
+          KEYSTORE_PW: ${{ secrets.VCVR_KEYSTORE_PW }}
+          KEY_ALIAS: ${{ secrets.VCVR_KEY_ALIAS }}
+          KEY_PW: ${{ secrets.VCVR_KEY_PW }}
+          CERT_SHA256: ${{ vars.VCVR_CERT_SHA256 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            ( umask 077; echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore" )
+            KS="$RUNNER_TEMP/release.keystore"; ALIAS="$KEY_ALIAS"; WANT="$CERT_SHA256"
+            export KSPW="$KEYSTORE_PW" KPW="$KEY_PW"
+            [ -n "$WANT" ] || { echo "::error::set the VCVR_CERT_SHA256 repository variable"; exit 1; }
+          else
+            echo "::warning::Signing with the PUBLIC debug key in the repo. Add the VCVR_KEYSTORE_* secrets (SECURITY.md)."
+            KS="$GITHUB_WORKSPACE/stream/vcvr-debug.keystore"; ALIAS=androiddebugkey; export KSPW=android KPW=android
+            WANT=3a076fe02088a64b1cb50c82ef7e1b8046f99fe729e17faeb599e8cc798be25d
+          fi
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" sign --ks "$KS" --ks-key-alias "$ALIAS" --ks-pass env:KSPW --key-pass env:KPW \
+            --out vicecityvr-stream.apk unsigned-stream.apk
+          rm -f "$RUNNER_TEMP/release.keystore"
+          # refuse an APK that is not signed with exactly the expected key, or that is debuggable
+          "$BT/apksigner" verify --print-certs vicecityvr-stream.apk | tee /tmp/certs.txt
+          grep -qi "Signer #1 certificate SHA-256 digest: $WANT" /tmp/certs.txt
+          ! grep -q "Signer #2" /tmp/certs.txt
+          if "$BT/aapt2" dump xmltree vicecityvr-stream.apk --file AndroidManifest.xml | grep -q 'debuggable.*=true'; then
+            echo "::error::APK is debuggable"; exit 1; fi
+          sha256sum vicecityvr-stream.apk | tee vicecityvr-stream.apk.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4
+        with:
+          name: vicecityvr-stream
+          path: |
+            vicecityvr-stream.apk
+            vicecityvr-stream.apk.sha256
+          if-no-files-found: error
+
   publish:
     # Separate job: the only place with a write token, and it runs no third-party build code.
-    needs: build
+    needs: sign
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

@@ -12,7 +12,7 @@ Protocol sources (cross-checked): Monado src/xrt/drivers/psvr, OpenHMD src/drv_p
   interface 4 = IMU sensor reports (64 bytes, 2 samples each, ~1 kHz sample rate)
   interface 5 = control: 8-byte commands out, 20-byte 0xF0 status reports in
 """
-import argparse, base64, ctypes, hashlib, http.client, ipaddress, json, math, os, queue, socket, struct, sys, threading, time
+import argparse, base64, ctypes, hashlib, hmac, http.client, http.cookies, secrets, ipaddress, json, math, os, queue, socket, struct, sys, threading, time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -25,8 +25,12 @@ BTN_VOL_UP, BTN_VOL_DOWN, BTN_MUTE = 2, 4, 8
 GYRO_SCALE = 0.00105            # rad/s per LSB (Monado, OpenHMD)
 ACCEL_SCALE = 1.0 / 16384.0     # g per LSB
 TICK_S = 1e-6                   # sensor tick = 1 microsecond, 24-bit counter
-BIAS_RESIDUAL = 0.01            # rad/s: continuous bias tracking only within this of the learned bias
+BIAS_RESIDUAL = 0.01            # rad/s: while worn, bias tracking only within this of the learned bias...
+STEADY_S = 30.0                 # ...or after this long of one unchanging reading (heals a bias learned while turning)
 W_LP_ALPHA = 1 - math.exp(-2 * math.pi * 15 / 1000)   # 15 Hz pole at the 1 kHz sample rate
+RECENTER_GAP_S = 1.0            # minimum time between recenters requested over the socket (each one snaps yaw)
+MAX_CLIENTS = 16
+HTTP_TIMEOUT_S = 15             # idle HTTP connections (WebSockets excepted) are closed after this
 CMD_GAP_S = 2.0                 # minimum time between headset power/mode commands
 RECAL_GAP_S = 5.0               # minimum time between IMU recalibrations requested over the socket
 WS_QUEUE = 64                   # frames queued per client before it is dropped as too slow
@@ -139,12 +143,16 @@ class Fusion:
     """Gyro integration + accelerometer tilt correction (Mahony-style), gyro bias learned while still.
     Yaw has no absolute reference on PSVR1 (no magnetometer): it drifts slowly; recenter fixes it."""
     def __init__(self):
+        self.worn = True          # unknown counts as worn (the cautious case); psvrd updates it from the headset
         self.reset()
 
-    def reset(self):
+    def reset(self, keep_bias=False):
+        """keep_bias: re-level the view but keep the learned gyro bias. A recalibration requested while the head may
+        be moving must not re-learn bias, or a slow turn at that moment becomes permanent drift."""
         self.q = (1.0, 0.0, 0.0, 0.0); self.w = (0.0, 0.0, 0.0)
-        self.bias = [0.0, 0.0, 0.0]; self.bias_n = 0; self.calibrated = False
-        self.last_tick = None; self.still_t = 0.0
+        if not keep_bias:
+            self.bias = [0.0, 0.0, 0.0]; self.bias_n = 0; self.calibrated = False
+        self.last_tick = None; self.still_t = 0.0; self.steady_t = 0.0; self.seg = [0.0, 0.0, 0.0]
         self.w_lp1 = self.w_lp = (0.0, 0.0, 0.0)
 
     def feed(self, tick, gyro, accel):
@@ -163,10 +171,18 @@ class Fusion:
                 if self.bias_n >= 1500: self.calibrated = True
             else:
                 self.bias_n = 0
-        elif still and max(abs(gyro[i] - self.bias[i]) for i in range(3)) < BIAS_RESIDUAL:
-            # keep tracking slow bias drift, but only when the reading is already close to the learned bias.
-            # A steady slow turn (under the 0.05 rad/s "still" threshold) used to be absorbed as bias and vanish.
-            for i in range(3): self.bias[i] += (gyro[i] - self.bias[i]) * 0.0005
+        elif still:
+            # Keep tracking slow bias drift. Off the head (resting) any steady reading is bias. On the head, a steady
+            # slow turn (under the 0.05 rad/s "still" threshold) looks the same as bias, so only readings already close
+            # to the learned bias are used, or a reading that has stayed unchanged for STEADY_S (no person turns that
+            # evenly for that long; this also heals a bias that was learned while turning).
+            self.seg = [s + (g - s) * 0.01 for s, g in zip(self.seg, gyro)]
+            self.steady_t = self.steady_t + dt if max(abs(g - s) for g, s in zip(gyro, self.seg)) < 0.01 else 0.0
+            resid = max(abs(gyro[i] - self.bias[i]) for i in range(3))
+            if not self.worn or resid < BIAS_RESIDUAL or self.steady_t >= STEADY_S:
+                for i in range(3): self.bias[i] += (gyro[i] - self.bias[i]) * 0.0005
+        else:
+            self.steady_t = 0.0
         w = [gyro[i] - self.bias[i] for i in range(3)]
         if an > 0.5:                                                 # tilt correction toward gravity (+Y up)
             down_body = tuple(-c / an for c in accel)               # accel reads +1g opposite gravity
@@ -249,16 +265,16 @@ class WSClient:
 class Hub:
     def __init__(self):
         self.fusion = Fusion(); self.lock = threading.Lock()
-        self.clients = set(); self.usb = None; self.prox = 0
+        self.clients = set(); self.usb = None; self.prox = 0; self.pending = 0
         self.status = {'power': None, 'vr': None, 'worn': None, 'source': 'none'}
         self.recenter_q = (1.0, 0.0, 0.0, 0.0)
-        self.cmd_lock = threading.Lock(); self.last_cmd = 0.0; self.last_recal = 0.0
+        self.cmd_lock = threading.Lock(); self.last_cmd = 0.0; self.last_recal = 0.0; self.last_recenter = 0.0
 
     def recal(self):
         """IMU reset requested over the socket: at most once per RECAL_GAP_S (each reset snaps the view)."""
         with self.lock:
             if time.time() - self.last_recal < RECAL_GAP_S: return False
-            self.last_recal = time.time(); self.fusion.reset(); return True
+            self.last_recal = time.time(); self.fusion.reset(keep_bias=self.fusion.calibrated); return True
 
     def pose_msg(self):
         with self.lock:
@@ -272,6 +288,11 @@ class Hub:
             if c is exclude: continue
             c.send_text(msg)
             if not c.alive: self.clients.discard(c)
+
+    def recenter_limited(self):
+        """Recenter requested over the socket: at most once per RECENTER_GAP_S (each one snaps the view's yaw)."""
+        if time.time() - self.last_recenter < RECENTER_GAP_S: return False
+        self.last_recenter = time.time(); self.recenter(); return True
 
     def recenter(self):
         with self.lock:   # remove current yaw only; pitch/roll stay true to gravity
@@ -330,7 +351,7 @@ def control_loop(usb):
         try: pkt = usb.read(CONTROL_IFACE, 64, 500)
         except OSError as e: log('control read error:', e); time.sleep(0.5); continue
         s = parse_status(pkt) if pkt else None
-        if s: HUB.status.update(s)
+        if s: HUB.status.update(s); HUB.fusion.worn = bool(s['worn'])
 
 def fake_loop():
     """No headset: slow figure-eight head motion so the renderer can be tested end to end."""
@@ -368,7 +389,10 @@ def lan_ip(ip):
     except ValueError: return False
     return any(a in ipaddress.IPv4Network(n) for n in ('127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'))
 
-PROXY_TYPES = ('image/', 'multipart/x-mixed-replace')
+# image types a browser decodes as pixels only (no SVG: it is a document that can carry script)
+PROXY_TYPES = ('image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/bmp', 'multipart/x-mixed-replace')
+CLIENTS_LOCK = threading.Lock()
+TOKEN = secrets.token_urlsafe(18)   # required from non-loopback clients (LAN mode); kept in a SameSite=Strict cookie
 
 def safe_join(base, rel):
     p = os.path.realpath(os.path.join(base, rel.lstrip('/')))
@@ -376,7 +400,28 @@ def safe_join(base, rel):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
+    timeout = HTTP_TIMEOUT_S          # slow or idle connections can't pile up threads (cleared for WebSockets)
+    set_cookie = False
     def log_message(self, *a): pass
+
+    def authorized(self):
+        """Loopback clients are covered by the Host/Origin checks. Anything arriving over the LAN (--bind 0.0.0.0) must
+        present the token once (?k=, from the URL psvrd prints) and then carries it in a SameSite=Strict cookie, which
+        browsers never attach to requests started by another site."""
+        try:
+            if ipaddress.ip_address(self.client_address[0]).is_loopback: return True
+        except ValueError: return False
+        k = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get('k', [''])[0]
+        if k and hmac.compare_digest(k, TOKEN): self.set_cookie = True; return True
+        c = http.cookies.SimpleCookie()
+        try: c.load(self.headers.get('Cookie', ''))
+        except http.cookies.CookieError: return False
+        return 'psvrk' in c and hmac.compare_digest(c['psvrk'].value, TOKEN)
+
+    def send_response(self, code, message=None):
+        super().send_response(code, message)
+        if self.set_cookie:
+            self.send_header('Set-Cookie', f'psvrk={TOKEN}; Path=/; HttpOnly; SameSite=Strict'); self.set_cookie = False
 
     def send_body(self, code, body, mime, extra=None):
         self.send_response(code)
@@ -386,7 +431,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers(); self.wfile.write(body)
 
     def do_GET(self):
-        if not host_ok(self.headers.get('Host')): return self.send_body(403, b'', 'text/plain')
+        if not host_ok(self.headers.get('Host')) or not self.authorized(): return self.send_body(403, b'', 'text/plain')
         url = urllib.parse.urlparse(self.path); path = url.path
         if path == '/ws' and self.headers.get('Upgrade', '').lower() == 'websocket':
             if not origin_ok(self.headers.get('Origin')): return self.send_body(403, b'', 'text/plain')
@@ -398,7 +443,12 @@ class Handler(BaseHTTPRequestHandler):
             body = open(f, 'rb').read() if os.path.exists(f) else b'{}'
             return self.send_body(200, body, MIME['.json'])
         if path == '/favicon.ico': return self.send_body(204, b'', 'image/x-icon')
-        if path == '/proxy': return self.proxy(urllib.parse.parse_qs(url.query).get('u', [''])[0])
+        if path == '/proxy':
+            # A page on another site can still point an <img> at this URL (no Origin on such GETs) and make the phone
+            # fetch LAN addresses blind. Browsers label every request with Sec-Fetch-Site; only our own pages may proxy.
+            if self.headers.get('Sec-Fetch-Site', 'same-origin') not in ('same-origin', 'none'):
+                return self.send_body(403, b'', 'text/plain')
+            return self.proxy(urllib.parse.parse_qs(url.query).get('u', [''])[0])
         if path.startswith('/models/'):
             f = safe_join(ARGS.models, path[len('/models/'):])
         else:
@@ -408,7 +458,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_body(200, body, MIME.get(os.path.splitext(f)[1], 'application/octet-stream'))
 
     def do_POST(self):
-        if not host_ok(self.headers.get('Host')) or not origin_ok(self.headers.get('Origin')):
+        if not host_ok(self.headers.get('Host')) or not origin_ok(self.headers.get('Origin')) or not self.authorized():
             return self.send_body(403, b'', 'text/plain')
         if self.path != '/calibration.json': return self.send_body(404, b'', 'text/plain')
         # application/json is not a CORS "simple" type, so a browser can't send it cross-site without a preflight
@@ -433,18 +483,21 @@ class Handler(BaseHTTPRequestHandler):
         inert bytes, so a fetched HTML page can never run as this origin."""
         p = urllib.parse.urlparse(u)
         if p.scheme != 'http' or not p.hostname: return self.send_body(400, b'http:// sources only', 'text/plain')
+        try: port = p.port or 80
+        except ValueError: return self.send_body(400, b'bad port', 'text/plain')
         try: ip = socket.gethostbyname(p.hostname)
         except OSError: return self.send_body(400, b'bad host', 'text/plain')
         if not lan_ip(ip): return self.send_body(403, b'only local-network sources', 'text/plain')
         try:
-            conn = http.client.HTTPConnection(ip, p.port or 80, timeout=5)
+            if ip.startswith('127.') and port == ARGS.port: return self.send_body(400, b'not itself', 'text/plain')
+            conn = http.client.HTTPConnection(ip, port, timeout=5)
             conn.request('GET', (p.path or '/') + ('?' + p.query if p.query else ''), headers={'Host': p.netloc.rsplit('@', 1)[-1]})
             up = conn.getresponse()
         except (OSError, http.client.HTTPException, ValueError):
             return self.send_body(502, b'source unreachable', 'text/plain')     # no error detail: it leaked banners
         if up.status != 200: conn.close(); return self.send_body(502, b'source error', 'text/plain')
         ctype = up.getheader('Content-Type', '')
-        if not ctype.lower().startswith(PROXY_TYPES): ctype = 'application/octet-stream'
+        if not ctype.lower().strip().startswith(PROXY_TYPES): ctype = 'application/octet-stream'
         self.send_response(200)
         self.send_header('Content-Type', ctype)
         self.send_header('Content-Security-Policy', "sandbox; default-src 'none'"); self.send_header('X-Content-Type-Options', 'nosniff')
@@ -460,12 +513,23 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
 
     def websocket(self):
+        with CLIENTS_LOCK:            # check and reserve atomically, so a burst of connections can't overshoot the cap
+            if len(HUB.clients) + HUB.pending >= MAX_CLIENTS: return self.send_body(503, b'too many clients', 'text/plain')
+            HUB.pending += 1; self.reserved = True
+        try: return self._websocket()
+        finally:
+            if self.reserved:
+                with CLIENTS_LOCK: HUB.pending -= 1
+
+    def _websocket(self):
         key = self.headers.get('Sec-WebSocket-Key', '')
         acc = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
         self.send_response(101); self.send_header('Upgrade', 'websocket'); self.send_header('Connection', 'Upgrade')
         self.send_header('Sec-WebSocket-Accept', acc); self.end_headers(); self.wfile.flush()
+        self.connection.settimeout(None)
         self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        c = WSClient(self.connection); HUB.clients.add(c)
+        c = WSClient(self.connection)
+        with CLIENTS_LOCK: HUB.clients.add(c); HUB.pending -= 1; self.reserved = False
         c.send_text(json.dumps({'type': 'hello', 'status': HUB.status}))
         try:
             while True:
@@ -476,7 +540,8 @@ class Handler(BaseHTTPRequestHandler):
                 t = m.get('type')
                 if t == 'usb': threading.Thread(target=HUB.command, args=(m.get('cmd', ''),), daemon=True).start()
                 elif t == 'recal': HUB.recal()
-                elif t == 'recenter': HUB.recenter(); HUB.broadcast(text, exclude=c)
+                elif t == 'recenter':
+                    if HUB.recenter_limited(): HUB.broadcast(text, exclude=c)
                 elif t in ('set', 'settings', 'preset', 'nudge'): HUB.broadcast(text, exclude=c)   # control page <-> renderer
         except (ConnectionError, OSError): pass
         finally:
@@ -511,6 +576,8 @@ def main():
     threading.Thread(target=pose_loop, args=(ARGS.hz,), daemon=True).start()
     srv = ThreadingHTTPServer((ARGS.bind, ARGS.port), Handler); srv.daemon_threads = True
     log(f'renderer: http://127.0.0.1:{ARGS.port}/')
+    if not ARGS.bind.startswith('127.'):
+        log(f'LAN mode: other devices open http://<phone-ip>:{ARGS.port}/?k={TOKEN} (and need --allow-host <phone-ip>)')
     try: srv.serve_forever()
     except KeyboardInterrupt: pass
     finally:

@@ -113,9 +113,18 @@ def test_proxy_restricted():
     assert _status(q('ftp://127.0.0.1:8799/')) == 400
     assert _status(q('http://8.8.8.8/')) == 403
     assert _status(q('http://127.0.0.1:1/')) == 502
-    # an HTML page from a local source must come back as inert bytes, not as a page of this origin
-    r = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(q('http://127.0.0.1:8799/'), timeout=5)
-    assert r.headers['Content-Type'] == 'application/octet-stream' and 'sandbox' in r.headers['Content-Security-Policy']
+    # an HTML page or SVG from a local source must come back as inert bytes, not as a document of this origin
+    import http.server
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            t = 'image/svg+xml' if self.path.endswith('.svg') else 'text/html'
+            self.send_response(200); self.send_header('Content-Type', t); self.end_headers(); self.wfile.write(b'<svg/>')
+    srv = http.server.HTTPServer(('127.0.0.1', 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+    for path in ('/x.html', '/x.svg'):
+        r = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(q(f'http://127.0.0.1:{srv.server_port}{path}'), timeout=5)
+        assert r.headers['Content-Type'] == 'application/octet-stream' and 'sandbox' in r.headers['Content-Security-Policy'], path
+    srv.shutdown()
 
 def test_slow_turn_not_absorbed():
     f = P.Fusion(); tick = 0
@@ -158,6 +167,31 @@ def test_silent_client_does_not_block_others():
     t.join(3)
     assert got[0] == 3000 * 204, got[0]                       # the live client got every frame
     assert not silent.alive and silent not in h.clients       # the silent one was dropped, not waited on
+
+def test_recal_keeps_bias_and_bad_bias_heals():
+    f = P.Fusion(); tick = 0
+    for _ in range(2000): tick += 1000; f.feed(tick & 0xFFFFFF, (0, 0.02, 0), (0, 1.0, 0))     # true bias 0.02
+    f.reset(keep_bias=True)
+    for _ in range(2000): tick += 1000; f.feed(tick & 0xFFFFFF, (0, 0.06, 0), (0, 1.0, 0))     # recal while turning
+    assert f.calibrated and abs(f.bias[1] - 0.02) < 1e-3, f.bias                              # the turn was not learned
+    g = P.Fusion(); tick = 0
+    for _ in range(2000): tick += 1000; g.feed(tick & 0xFFFFFF, (0, 0.04, 0), (0, 1.0, 0))     # startup while turning
+    for _ in range(45000): tick += 1000; g.feed(tick & 0xFFFFFF, (0, 0.0, 0), (0, 1.0, 0))     # then still
+    assert abs(g.bias[1]) < 0.002, g.bias                                                     # healed, not permanent
+    h = P.Fusion(); h.worn = False; tick = 0
+    for _ in range(2000): tick += 1000; h.feed(tick & 0xFFFFFF, (0, 0.04, 0), (0, 1.0, 0))
+    for _ in range(8000): tick += 1000; h.feed(tick & 0xFFFFFF, (0, 0.0, 0), (0, 1.0, 0))
+    assert abs(h.bias[1]) < 0.002, h.bias                                                     # off the head: heals in seconds
+
+def test_recenter_rate_limited():
+    h = P.Hub()
+    assert h.recenter_limited() and not h.recenter_limited()
+
+def test_proxy_needs_same_site():
+    base = 'http://127.0.0.1:8799/proxy?u=' + urllib.parse.quote('http://127.0.0.1:1/', safe='')
+    assert _status(base, headers={'Sec-Fetch-Site': 'cross-site'}) == 403                    # <img> from another site
+    assert _status(base, headers={'Sec-Fetch-Site': 'same-origin'}) == 502
+    assert _status('http://127.0.0.1:8799/proxy?u=' + urllib.parse.quote('http://127.0.0.1:8799/', safe='')) == 400   # itself
 
 if __name__ == '__main__':
     import tempfile
