@@ -7,8 +7,8 @@ PS5 Remote Play on the Pixel, plus the PS5 encoder's own motion vectors read out
   skips the inverse transform and deblocking and exports motion vectors. The hardware decoder still makes the picture.
 - The stream statistics overlay gains a line: extraction CPU ms per frame, share of the picture with vectors,
   average motion, dropped frames. Choose **H.264** in the app's video settings (HEVC streams have no extractor yet).
-- Built on GitHub Actions; the APK is on the `stream-latest` release. Signed with `vcvr-debug.keystore`
-  (a debug key, committed on purpose so every build installs over the last; not a secret).
+- Built on GitHub Actions; the unsigned APK is on the `stream-latest` release. Install it with
+  `bash tools/install-stream.sh` in Termux, which signs it with the phone's own key (see SECURITY.md §1).
 
 Tested here: `test/mvtest.c` feeds a clip of a texture sliding exactly 4 px/frame; the extractor reports (-4.00, 0.00)
 with 99% of the picture covered, about 5 ms CPU per 1080p frame on a desktop core.

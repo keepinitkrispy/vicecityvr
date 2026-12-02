@@ -1,5 +1,6 @@
 # Builds the Vice City VR stream app: Momiji (chiaki-ng based PS5 Remote Play) + motion-vector extraction.
-# Output: an installable APK on the "stream-latest" release of this repository (main only).
+# Output: an unsigned APK on the "stream-latest" release (main only). Install it with tools/install-stream.sh on the
+# phone, which signs it with the phone's own key.
 # Other branches (including AI-agent branches like ccr-* and codex/psvr-*) build and upload a workflow artifact,
 # but never publish a release: a release installs over the real app, so only reviewed code on main may make one.
 name: stream-app
@@ -85,9 +86,8 @@ jobs:
         env:
           VCVR_FFMPEG_DIR: ${{ github.workspace }}/ffmpeg-android
         run: |
-          # Gradle here runs third-party code (Momiji, plugins, Maven dependencies), so the release key never comes
-          # near it: the build is signed with a throwaway key made for this run, and the "sign" job re-signs the APK
-          # with the release key in a job that runs no build code.
+          # Gradle insists on signing, so it gets a throwaway key made for this run; the "check" job strips that
+          # signature. There is no release key in CI at all: the phone signs the APK with its own key.
           keytool -genkeypair -keystore "$RUNNER_TEMP/throwaway.keystore" -storepass throwaway -keypass throwaway \
             -alias throwaway -keyalg RSA -keysize 2048 -validity 2 -dname CN=throwaway -noprompt
           {
@@ -116,56 +116,43 @@ jobs:
             momiji/android/app/build/outputs/logs/**
           if-no-files-found: ignore
 
-  sign:
-    # Holds the release key; runs only Android SDK tools on the built APK, never the project's build code.
+  check:
+    # No signing key exists in CI. The release APK is unsigned; the phone signs it with its own key
+    # (tools/install-stream.sh), so only that phone can produce an update Android accepts.
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4 (for the fallback key only)
-        with: { persist-credentials: false, sparse-checkout: stream/vcvr-debug.keystore, sparse-checkout-cone-mode: false }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093   # v4
         with: { name: unsigned-stream }
-      - name: Sign and check
-        env:
-          KEYSTORE_B64: ${{ secrets.VCVR_KEYSTORE_B64 }}
-          KEYSTORE_PW: ${{ secrets.VCVR_KEYSTORE_PW }}
-          KEY_ALIAS: ${{ secrets.VCVR_KEY_ALIAS }}
-          KEY_PW: ${{ secrets.VCVR_KEY_PW }}
-          CERT_SHA256: ${{ vars.VCVR_CERT_SHA256 }}
+      - name: Strip the throwaway signature and check
         run: |
-          if [ -n "$KEYSTORE_B64" ]; then
-            ( umask 077; echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore" )
-            KS="$RUNNER_TEMP/release.keystore"; ALIAS="$KEY_ALIAS"; WANT=$(echo "$CERT_SHA256" | tr -d ": " | tr "A-F" "a-f")
-            export KSPW="$KEYSTORE_PW" KPW="$KEY_PW"
-            [ -n "$WANT" ] || { echo "::error::set the VCVR_CERT_SHA256 repository variable"; exit 1; }
-          else
-            echo "::warning::Signing with the PUBLIC debug key in the repo. Add the VCVR_KEYSTORE_* secrets (SECURITY.md)."
-            KS="$GITHUB_WORKSPACE/stream/vcvr-debug.keystore"; ALIAS=androiddebugkey; export KSPW=android KPW=android
-            WANT=3a076fe02088a64b1cb50c82ef7e1b8046f99fe729e17faeb599e8cc798be25d
-          fi
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          "$BT/apksigner" sign --ks "$KS" --ks-key-alias "$ALIAS" --ks-pass env:KSPW --key-pass env:KPW \
-            --out vicecityvr-stream.apk unsigned-stream.apk
-          rm -f "$RUNNER_TEMP/release.keystore"
-          # refuse an APK that is not signed with exactly the expected key, or that is debuggable
-          "$BT/apksigner" verify --print-certs vicecityvr-stream.apk | tee /tmp/certs.txt
-          # every signature scheme must name exactly one certificate, and it must be the expected one (this also
-          # catches a leftover throwaway signer). apksigner's wording differs by version, so compare the digests only.
-          test "$(grep -i 'certificate SHA-256 digest' /tmp/certs.txt | awk '{print tolower($NF)}' | sort -u)" = "$WANT"
-          if "$BT/aapt2" dump xmltree vicecityvr-stream.apk --file AndroidManifest.xml | grep -q 'debuggable.*=true'; then
+          # copy every entry into a fresh zip: that drops the v2/v3 signing block and any v1 signature files
+          python3 - <<'PY'
+          import re, zipfile
+          sig = re.compile(r'META-INF/([^/]+\.(SF|RSA|DSA|EC)|MANIFEST\.MF)$', re.I)
+          with zipfile.ZipFile('unsigned-stream.apk') as src, zipfile.ZipFile('stripped.apk', 'w') as dst:
+              for i in src.infolist():
+                  if not sig.match(i.filename):
+                      dst.writestr(i, src.read(i), compress_type=i.compress_type)
+          PY
+          "$BT/zipalign" -f -p 4 stripped.apk vicecityvr-stream-unsigned.apk
+          if "$BT/apksigner" verify vicecityvr-stream-unsigned.apk 2>/dev/null; then
+            echo "::error::APK still carries a signature"; exit 1; fi
+          if "$BT/aapt2" dump xmltree vicecityvr-stream-unsigned.apk --file AndroidManifest.xml | grep -q 'debuggable.*=true'; then
             echo "::error::APK is debuggable"; exit 1; fi
-          sha256sum vicecityvr-stream.apk | tee vicecityvr-stream.apk.sha256
+          sha256sum vicecityvr-stream-unsigned.apk | tee vicecityvr-stream-unsigned.apk.sha256
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4
         with:
           name: vicecityvr-stream
           path: |
-            vicecityvr-stream.apk
-            vicecityvr-stream.apk.sha256
+            vicecityvr-stream-unsigned.apk
+            vicecityvr-stream-unsigned.apk.sha256
           if-no-files-found: error
 
   publish:
     # Separate job: the only place with a write token, and it runs no third-party build code.
-    needs: sign
+    needs: check
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -178,8 +165,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          sha256sum -c vicecityvr-stream.apk.sha256
+          sha256sum -c vicecityvr-stream-unsigned.apk.sha256
           gh release delete stream-latest --yes --cleanup-tag || true
-          gh release create stream-latest vicecityvr-stream.apk vicecityvr-stream.apk.sha256 --prerelease --target "$GITHUB_SHA" \
+          gh release create stream-latest vicecityvr-stream-unsigned.apk vicecityvr-stream-unsigned.apk.sha256 --prerelease --target "$GITHUB_SHA" \
             --title "Stream app main (build ${GITHUB_RUN_NUMBER})" \
-            --notes "Momiji ${{ env.MOMIJI_COMMIT }} + motion-vector extraction. Built from ${GITHUB_SHA}."
+            --notes "Momiji ${{ env.MOMIJI_COMMIT }} + motion-vector extraction. Built from ${GITHUB_SHA}. Unsigned: install with tools/install-stream.sh on the phone."
