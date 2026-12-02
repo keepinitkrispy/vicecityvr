@@ -3,10 +3,13 @@
 # and the Depth Anything V2 Small model. Downloads the last two on first run.
 set -euo pipefail
 cd "$(dirname "$0")"
-SDK="${ANDROID_SDK:-$HOME/sdk}"
+SDK="${ANDROID_SDK:-${ANDROID_HOME:-}}"
+if [ -z "$SDK" ]; then
+  if [ -d "$HOME/android-sdk" ]; then SDK="$HOME/android-sdk"; else SDK="$HOME/sdk"; fi
+fi
 JAR="$(ls "$SDK"/platforms/android-*/android.jar | sort -V | tail -1)"
-BT="$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)"
-D8="${D8:-$BT/d8}"; AAPT2="${AAPT2:-$BT/aapt2}"; ZIPALIGN="${ZIPALIGN:-$BT/zipalign}"; APKSIGNER="${APKSIGNER:-$BT/apksigner}"
+BT="$(find "$SDK"/build-tools -mindepth 1 -maxdepth 1 -type d -print | sort -V | tail -1)"
+D8="${D8:-$(command -v d8 || printf '%s' "$BT/d8")}"; AAPT2="${AAPT2:-$(command -v aapt2 || printf '%s' "$BT/aapt2")}"; ZIPALIGN="${ZIPALIGN:-$(command -v zipalign || printf '%s' "$BT/zipalign")}"; APKSIGNER="${APKSIGNER:-$(command -v apksigner || printf '%s' "$BT/apksigner")}"
 mkdir -p deps assets
 [ -f deps/ort.aar ] || curl -sSL -o deps/ort.aar https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.20.0/onnxruntime-android-1.20.0.aar
 for a in api provider shared aidl; do
