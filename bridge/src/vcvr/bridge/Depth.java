@@ -33,6 +33,8 @@ final class Depth {
     volatile long lastMs = 0;
 
     int[] cand = null; int candCount = 0;         // border detection hysteresis
+    int fullFallbackCount = 0;
+    static final int FULL_FALLBACK_HOLD = 12;     // ignore brief dark-frame fallbacks while cropped
     int[] box = {0, 0, RW - 1, RH - 1};           // current content box in readback pixels: c0, r0, c1, r1
 
     Depth(byte[] model, int threads) throws Exception {
@@ -62,11 +64,26 @@ final class Depth {
         return new int[]{c0, r0, c1, r1};
     }
 
+    // A brief dark frame can look like a full-frame fallback. Keep an established crop until
+    // the fallback persists long enough to be a real format change, while retaining evidence
+    // for the cropped candidate across the transient fallback frames.
+    static boolean isFullBox(int[] b) {
+        return b[0] == 0 && b[1] == 0 && b[2] == RW - 1 && b[3] == RH - 1;
+    }
+
     // Accept a new box only after it has been seen 3 times in a row (stops flicker on dark scenes).
     void updateBox(int[] b) {
-        if (cand != null && Math.abs(b[0] - cand[0]) <= 2 && Math.abs(b[1] - cand[1]) <= 2
-            && Math.abs(b[2] - cand[2]) <= 2 && Math.abs(b[3] - cand[3]) <= 2) candCount++;
-        else { cand = b; candCount = 1; }
+        boolean cropped = !isFullBox(box);
+        if (cropped && isFullBox(b)) {
+            fullFallbackCount++;
+            if (fullFallbackCount < FULL_FALLBACK_HOLD) return;
+            cand = b; candCount = 3;
+        } else {
+            fullFallbackCount = 0;
+            if (cand != null && Math.abs(b[0] - cand[0]) <= 2 && Math.abs(b[1] - cand[1]) <= 2
+                && Math.abs(b[2] - cand[2]) <= 2 && Math.abs(b[3] - cand[3]) <= 2) candCount++;
+            else { cand = b; candCount = 1; }
+        }
         if (candCount >= 3 && !Arrays.equals(cand, box)) { box = cand.clone(); emaValid = false; }
     }
 
@@ -96,7 +113,7 @@ final class Depth {
         for (int i = 0, j = 0; i < W * H; i += 8) s[j++] = d[i];
         Arrays.sort(s);
         float lo = s[(int) (s.length * 0.02f)], hi = s[(int) (s.length * 0.98f)], k = hi > lo ? 1f / (hi - lo) : 0;
-        float a = emaValid ? 0.6f : 1f;
+        float a = emaValid ? 0.4f : 1f;
         for (int i = 0; i < W * H; i++) {
             float v = Math.max(0f, Math.min(1f, (d[i] - lo) * k));
             ema[i] = ema[i] + a * (v - ema[i]);
