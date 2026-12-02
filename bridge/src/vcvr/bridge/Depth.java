@@ -113,7 +113,7 @@ final class Depth {
         for (int i = 0, j = 0; i < W * H; i += 8) s[j++] = d[i];
         Arrays.sort(s);
         float lo = s[(int) (s.length * 0.02f)], hi = s[(int) (s.length * 0.98f)], k = hi > lo ? 1f / (hi - lo) : 0;
-        float a = emaValid ? 0.6f : 1f;
+        float a = emaValid ? 0.4f : 1f;
         for (int i = 0; i < W * H; i++) {
             float v = Math.max(0f, Math.min(1f, (d[i] - lo) * k));
             ema[i] = ema[i] + a * (v - ema[i]);
