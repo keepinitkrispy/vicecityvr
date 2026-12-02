@@ -12,8 +12,8 @@ Protocol sources (cross-checked): Monado src/xrt/drivers/psvr, OpenHMD src/drv_p
   interface 4 = IMU sensor reports (64 bytes, 2 samples each, ~1 kHz sample rate)
   interface 5 = control: 8-byte commands out, 20-byte 0xF0 status reports in
 """
-import argparse, base64, ctypes, hashlib, json, math, os, socket, struct, sys, threading, time
-import urllib.parse, urllib.request
+import argparse, base64, ctypes, hashlib, http.client, ipaddress, json, math, os, queue, socket, struct, sys, threading, time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -25,6 +25,12 @@ BTN_VOL_UP, BTN_VOL_DOWN, BTN_MUTE = 2, 4, 8
 GYRO_SCALE = 0.00105            # rad/s per LSB (Monado, OpenHMD)
 ACCEL_SCALE = 1.0 / 16384.0     # g per LSB
 TICK_S = 1e-6                   # sensor tick = 1 microsecond, 24-bit counter
+BIAS_RESIDUAL = 0.01            # rad/s: continuous bias tracking only within this of the learned bias
+W_LP_ALPHA = 1 - math.exp(-2 * math.pi * 15 / 1000)   # 15 Hz pole at the 1 kHz sample rate
+CMD_GAP_S = 2.0                 # minimum time between headset power/mode commands
+RECAL_GAP_S = 5.0               # minimum time between IMU recalibrations requested over the socket
+WS_QUEUE = 64                   # frames queued per client before it is dropped as too slow
+WS_MAX_MSG = 1 << 20
 
 def log(*a):
     print(time.strftime('%H:%M:%S'), *a, file=sys.stderr, flush=True)
@@ -139,6 +145,7 @@ class Fusion:
         self.q = (1.0, 0.0, 0.0, 0.0); self.w = (0.0, 0.0, 0.0)
         self.bias = [0.0, 0.0, 0.0]; self.bias_n = 0; self.calibrated = False
         self.last_tick = None; self.still_t = 0.0
+        self.w_lp1 = self.w_lp = (0.0, 0.0, 0.0)
 
     def feed(self, tick, gyro, accel):
         if self.last_tick is None:
@@ -156,7 +163,9 @@ class Fusion:
                 if self.bias_n >= 1500: self.calibrated = True
             else:
                 self.bias_n = 0
-        elif still:                                                  # keep tracking slow bias drift
+        elif still and max(abs(gyro[i] - self.bias[i]) for i in range(3)) < BIAS_RESIDUAL:
+            # keep tracking slow bias drift, but only when the reading is already close to the learned bias.
+            # A steady slow turn (under the 0.05 rad/s "still" threshold) used to be absorbed as bias and vanish.
             for i in range(3): self.bias[i] += (gyro[i] - self.bias[i]) * 0.0005
         w = [gyro[i] - self.bias[i] for i in range(3)]
         if an > 0.5:                                                 # tilt correction toward gravity (+Y up)
@@ -168,6 +177,10 @@ class Fusion:
             k = 2.0 if not self.calibrated else 0.6
             w = [w[i] + k * e[i] for i in range(3)]                 # Mahony: omega += Kp * (measured x estimated)
         self.w = tuple(w)
+        # two-pole low-pass (~15 Hz) for what leaves the process: prediction only needs head-motion rates, and the raw
+        # 1 kHz gyro also carries audio-band vibration (e.g. the wearer's voice through the skull)
+        self.w_lp1 = tuple(a + W_LP_ALPHA * (b - a) for a, b in zip(self.w_lp1, w))
+        self.w_lp = tuple(a + W_LP_ALPHA * (b - a) for a, b in zip(self.w_lp, self.w_lp1))
         dq = (1.0, w[0] * dt / 2, w[1] * dt / 2, w[2] * dt / 2)
         self.q = qnorm(qmul(self.q, dq))
 
@@ -175,16 +188,38 @@ class Fusion:
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
 class WSClient:
+    """Each client has its own bounded queue and sender thread, so one client that stops reading can never block
+    the pose stream to the others. A client whose queue fills is dropped."""
     def __init__(self, sock):
-        self.sock = sock; self.lock = threading.Lock(); self.alive = True
+        self.sock = sock; self.alive = True; self.q = queue.Queue(maxsize=WS_QUEUE)
+        threading.Thread(target=self._sender, daemon=True).start()
+
+    def _sender(self):
+        while self.alive:
+            frame = self.q.get()
+            if frame is None: break
+            try: self.sock.sendall(frame)
+            except OSError: self.alive = False
+
+    def _frame(self, op, data):
+        n = len(data)
+        hdr = bytes([0x80 | op, n]) if n < 126 else (bytes([0x80 | op, 126]) + struct.pack('>H', n) if n < 65536 else bytes([0x80 | op, 127]) + struct.pack('>Q', n))
+        return hdr + data
+
+    def _queue(self, frame):
+        if not self.alive: return
+        try: self.q.put_nowait(frame)
+        except queue.Full: self.close()
 
     def send_text(self, text):
-        data = text.encode(); n = len(data)
-        hdr = bytes([0x81, n]) if n < 126 else (bytes([0x81, 126]) + struct.pack('>H', n) if n < 65536 else bytes([0x81, 127]) + struct.pack('>Q', n))
-        try:
-            with self.lock: self.sock.sendall(hdr + data)
-        except OSError:
-            self.alive = False
+        self._queue(self._frame(0x1, text.encode()))
+
+    def close(self):
+        self.alive = False
+        try: self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+        try: self.q.put_nowait(None)
+        except queue.Full: pass
 
     def _recv_exact(self, n):
         b = b''
@@ -201,13 +236,12 @@ class WSClient:
             h = self._recv_exact(2); op = h[0] & 0x0F; fin = h[0] & 0x80; ln = h[1] & 0x7F
             if ln == 126: ln = struct.unpack('>H', self._recv_exact(2))[0]
             elif ln == 127: ln = struct.unpack('>Q', self._recv_exact(8))[0]
-            if ln > 1 << 20: return None
+            if ln > WS_MAX_MSG or len(buf) + ln > WS_MAX_MSG: return None   # cap whole messages, not just frames
             mask = self._recv_exact(4) if h[1] & 0x80 else b'\0\0\0\0'
             payload = bytes(c ^ mask[i % 4] for i, c in enumerate(self._recv_exact(ln)))
             if op == 8: return None
             if op == 9:
-                with self.lock: self.sock.sendall(bytes([0x8A, len(payload)]) + payload)
-                continue
+                self._queue(self._frame(0xA, payload[:125])); continue
             if op in (0, 1): buf += payload
             if fin and op in (0, 1): return buf.decode('utf-8', 'replace')
 
@@ -218,12 +252,19 @@ class Hub:
         self.clients = set(); self.usb = None; self.prox = 0
         self.status = {'power': None, 'vr': None, 'worn': None, 'source': 'none'}
         self.recenter_q = (1.0, 0.0, 0.0, 0.0)
+        self.cmd_lock = threading.Lock(); self.last_cmd = 0.0; self.last_recal = 0.0
+
+    def recal(self):
+        """IMU reset requested over the socket: at most once per RECAL_GAP_S (each reset snaps the view)."""
+        with self.lock:
+            if time.time() - self.last_recal < RECAL_GAP_S: return False
+            self.last_recal = time.time(); self.fusion.reset(); return True
 
     def pose_msg(self):
         with self.lock:
-            q = qnorm(qmul(self.recenter_q, self.fusion.q)); w = self.fusion.w
-            return json.dumps({'type': 'pose', 'q': [round(c, 6) for c in q], 'w': [round(c, 5) for c in w],
-                               'cal': self.fusion.calibrated, 'prox': self.prox,
+            q = qnorm(qmul(self.recenter_q, self.fusion.q)); w = self.fusion.w_lp
+            return json.dumps({'type': 'pose', 'q': [round(c, 6) for c in q], 'w': [round(c, 3) for c in w],
+                               'cal': self.fusion.calibrated,
                                'status': 'vr' if self.status.get('vr') else ('on' if self.status.get('power') else self.status['source'])})
 
     def broadcast(self, msg, exclude=None):
@@ -239,6 +280,19 @@ class Hub:
             self.recenter_q = (math.cos(-yaw / 2), 0.0, math.sin(-yaw / 2), 0.0)
 
     def command(self, name):
+        """One headset command at a time, at most one every CMD_GAP_S: a flood of power on/off messages would
+        otherwise flash the display at hardware level and stress the processor unit."""
+        if not self.cmd_lock.acquire(blocking=False):
+            log(f'headset busy, ignoring {name}'); return False
+        try:
+            if time.time() - self.last_cmd < CMD_GAP_S:
+                log(f'too soon after the last headset command, ignoring {name}'); return False
+            self.last_cmd = time.time()
+            return self._command(name)
+        finally:
+            self.cmd_lock.release()
+
+    def _command(self, name):
         if not self.usb:
             log(f'(no headset) ignoring {name}'); return False
         seq = {'vr': [(0x17, 1), (0x23, 1)], 'cinematic': [(0x23, 0)], 'power_off': [(0x23, 0), (0x17, 0)],
@@ -300,6 +354,22 @@ def pose_loop(hz):
 MIME = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.json': 'application/json',
         '.css': 'text/css', '.onnx': 'application/octet-stream', '.wasm': 'application/wasm', '.png': 'image/png'}
 
+ALLOWED_HOSTS = set()   # 'host:port' values a request may name (filled in main); anything else is DNS rebinding
+
+def host_ok(h):
+    return (h or '').lower() in ALLOWED_HOSTS
+
+def origin_ok(o):
+    """No Origin = not a browser (e.g. the alignment app). A browser always sends one; it must be our own page."""
+    return o is None or o.lower() in {'http://' + h for h in ALLOWED_HOSTS}
+
+def lan_ip(ip):
+    try: a = ipaddress.IPv4Address(ip)
+    except ValueError: return False
+    return any(a in ipaddress.IPv4Network(n) for n in ('127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'))
+
+PROXY_TYPES = ('image/', 'multipart/x-mixed-replace')
+
 def safe_join(base, rel):
     p = os.path.realpath(os.path.join(base, rel.lstrip('/')))
     return p if p.startswith(os.path.realpath(base) + os.sep) or p == os.path.realpath(base) else None
@@ -316,8 +386,11 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers(); self.wfile.write(body)
 
     def do_GET(self):
+        if not host_ok(self.headers.get('Host')): return self.send_body(403, b'', 'text/plain')
         url = urllib.parse.urlparse(self.path); path = url.path
-        if path == '/ws' and self.headers.get('Upgrade', '').lower() == 'websocket': return self.websocket()
+        if path == '/ws' and self.headers.get('Upgrade', '').lower() == 'websocket':
+            if not origin_ok(self.headers.get('Origin')): return self.send_body(403, b'', 'text/plain')
+            return self.websocket()
         if path == '/api/status':
             return self.send_body(200, json.dumps({**HUB.status, 'calibrated': HUB.fusion.calibrated, 'clients': len(HUB.clients)}).encode(), MIME['.json'])
         if path == '/calibration.json':
@@ -335,8 +408,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send_body(200, body, MIME.get(os.path.splitext(f)[1], 'application/octet-stream'))
 
     def do_POST(self):
+        if not host_ok(self.headers.get('Host')) or not origin_ok(self.headers.get('Origin')):
+            return self.send_body(403, b'', 'text/plain')
         if self.path != '/calibration.json': return self.send_body(404, b'', 'text/plain')
-        n = int(self.headers.get('Content-Length', 0) or 0)
+        # application/json is not a CORS "simple" type, so a browser can't send it cross-site without a preflight
+        if not self.headers.get('Content-Type', '').lower().startswith('application/json'):
+            return self.send_body(415, b'', 'text/plain')
+        try: n = int(self.headers.get('Content-Length', 0) or 0)
+        except ValueError: n = -1
+        if n < 0: return self.send_body(400, b'', 'text/plain')
         if n > 65536: return self.send_body(413, b'', 'text/plain')
         data = self.rfile.read(n)
         try: json.loads(data)
@@ -347,24 +427,36 @@ class Handler(BaseHTTPRequestHandler):
         self.send_body(200, b'ok', 'text/plain')
 
     def proxy(self, u):
-        """Relay an MJPEG/HTTP frame source so the page can read its pixels (same-origin)."""
-        host = urllib.parse.urlparse(u).hostname or ''
-        try: ip = socket.gethostbyname(host)
+        """Relay an MJPEG/HTTP frame source on the local network so the page can read its pixels (same-origin).
+        http:// only (no file://, ftp://), resolved once and connected to that same address (no DNS switch between
+        the check and the connection), no redirects, and only image types pass through: anything else is served as
+        inert bytes, so a fetched HTML page can never run as this origin."""
+        p = urllib.parse.urlparse(u)
+        if p.scheme != 'http' or not p.hostname: return self.send_body(400, b'http:// sources only', 'text/plain')
+        try: ip = socket.gethostbyname(p.hostname)
         except OSError: return self.send_body(400, b'bad host', 'text/plain')
-        if not (ip.startswith(('127.', '10.', '192.168.')) or ip.split('.')[0] == '172' and 16 <= int(ip.split('.')[1]) <= 31):
-            return self.send_body(403, b'only local-network sources', 'text/plain')
-        try: up = urllib.request.urlopen(u, timeout=5)
-        except Exception as e: return self.send_body(502, str(e).encode(), 'text/plain')
+        if not lan_ip(ip): return self.send_body(403, b'only local-network sources', 'text/plain')
+        try:
+            conn = http.client.HTTPConnection(ip, p.port or 80, timeout=5)
+            conn.request('GET', (p.path or '/') + ('?' + p.query if p.query else ''), headers={'Host': p.netloc.rsplit('@', 1)[-1]})
+            up = conn.getresponse()
+        except (OSError, http.client.HTTPException, ValueError):
+            return self.send_body(502, b'source unreachable', 'text/plain')     # no error detail: it leaked banners
+        if up.status != 200: conn.close(); return self.send_body(502, b'source error', 'text/plain')
+        ctype = up.getheader('Content-Type', '')
+        if not ctype.lower().startswith(PROXY_TYPES): ctype = 'application/octet-stream'
         self.send_response(200)
-        self.send_header('Content-Type', up.headers.get('Content-Type', 'application/octet-stream'))
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Security-Policy', "sandbox; default-src 'none'"); self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Cross-Origin-Resource-Policy', 'same-origin'); self.send_header('Cache-Control', 'no-store')
         self.send_header('Connection', 'close'); self.end_headers()
         try:
             while True:
-                chunk = up.read1(65536) if hasattr(up, 'read1') else up.read(65536)
+                chunk = up.read1(65536)
                 if not chunk: break
                 self.wfile.write(chunk)
-        except OSError: pass
+        except (OSError, http.client.HTTPException): pass
+        finally: conn.close()
         self.close_connection = True
 
     def websocket(self):
@@ -383,13 +475,12 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError: continue
                 t = m.get('type')
                 if t == 'usb': threading.Thread(target=HUB.command, args=(m.get('cmd', ''),), daemon=True).start()
-                elif t == 'recal':
-                    with HUB.lock: HUB.fusion.reset()
+                elif t == 'recal': HUB.recal()
                 elif t == 'recenter': HUB.recenter(); HUB.broadcast(text, exclude=c)
                 elif t in ('set', 'settings', 'preset', 'nudge'): HUB.broadcast(text, exclude=c)   # control page <-> renderer
         except (ConnectionError, OSError): pass
         finally:
-            HUB.clients.discard(c); self.close_connection = True
+            HUB.clients.discard(c); c.close(); self.close_connection = True
 
 # ----------------------------------------------------------------------------- main
 def main():
@@ -397,12 +488,16 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--port', type=int, default=8765)
     ap.add_argument('--bind', default='127.0.0.1')
+    ap.add_argument('--allow-host', action='append', default=[],
+                    help='extra host[:port] the pages may be opened as, e.g. the phone\'s LAN IP when using --bind 0.0.0.0')
     ap.add_argument('--vr', action='store_true', help='switch the headset to VR mode at start')
     ap.add_argument('--fake', action='store_true', help='no headset: synthetic head motion')
     ap.add_argument('--hz', type=int, default=250, help='pose messages per second')
     ap.add_argument('--models', default=os.path.join(ROOT, 'models'))
     ap.add_argument('fd', nargs='?', type=int, help='usbfs fd (termux-usb supplies it)')
     ARGS = ap.parse_args()
+    for h in ['127.0.0.1', 'localhost'] + ARGS.allow_host:
+        ALLOWED_HOSTS.add((h if ':' in h else f'{h}:{ARGS.port}').lower())
     if ARGS.fake:
         threading.Thread(target=fake_loop, daemon=True).start()
     elif ARGS.fd is not None:

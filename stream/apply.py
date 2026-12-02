@@ -121,8 +121,16 @@ depth_code = depth_code.replace('sess = env.createSession(model, so);', '''try {
 depth_dst.write_text(depth_code, encoding='utf-8')
 model = Path(M) / 'android/app/src/main/assets/depth.onnx'
 model.parent.mkdir(parents=True, exist_ok=True)
+# Pinned revision + hash: 'resolve/main' would ship whatever the model repo holds on the day of the build, inside a
+# signed APK, and ONNX parsing is native code.
+MODEL_URL = ('https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/'
+             '4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model_quantized.onnx')
+MODEL_SHA256 = 'fcf51f1b230362b28690bb9d1809bf0431f29cad20534e3f589bd7285547f20d'
 if not model.exists():
-    urllib.request.urlretrieve('https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx', str(model))
+    urllib.request.urlretrieve(MODEL_URL, str(model))
+import hashlib
+if hashlib.sha256(model.read_bytes()).hexdigest() != MODEL_SHA256:
+    model.unlink(); sys.exit('apply.py: depth.onnx hash mismatch, refusing to build with it')
 edit('android/app/build.gradle', 'dependencies {\n    implementation fileTree', "dependencies {\n    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.22.0'\n    implementation fileTree")
 edit(KT+'stream/PsvrOutput.kt', 'val renderer = VideoRenderer(width,height,false,0f,null,{ glView.requestRender() },onSurface)', 'val renderer = VideoRenderer(width,height,false,0f,null,{ glView.requestRender() },onSurface).also { it.neuralContext = activity.applicationContext }')
 edit(KT+'stream/VideoRenderer.kt', '    private var flowProgram: Program?=null', '''    var neuralContext: Context? = null
@@ -346,5 +354,12 @@ edit(activity_file, '\t\tstarted = true\n\t\tupdateSecondScreen()', '\t\tstarted
 edit(activity_file, '\t\tviewModel.session.pause()\n\t\tif (psvrOutput != null)', '\t\tpsvrUsb.stop()\n\t\tviewModel.session.pause()\n\t\tif (psvrOutput != null)')
 edit(video_renderer, '    private var surface: Surface? = null', '''    @Volatile private var surface: Surface? = null
     val outputSurface: Surface? get() = surface''')
+
+# The CI build is the debug build type (signed with the fixed key), which Android marks debuggable: then anything with
+# adb/Shizuku shell can `run-as` the app and read its data, including the PS5 Remote Play pairing keys.
+gradle = Path(M) / 'android/app/build.gradle'
+g = gradle.read_text(encoding='utf-8')
+if 'VCVR: not debuggable' not in g:
+    gradle.write_text(g + '\n// VCVR: not debuggable (see stream/apply.py)\nandroid { buildTypes { debug { debuggable false; jniDebuggable false } } }\n', encoding='utf-8')
 
 print('apply.py: all edits applied')

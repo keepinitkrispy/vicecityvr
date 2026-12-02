@@ -35,6 +35,13 @@ for f in os.listdir('build/apk/lib/arm64-v8a'):
 z.close()
 PY
 "$ZIPALIGN" -f -p 4 build/unsigned.apk build/aligned.apk
-"$APKSIGNER" sign --ks ../stream/vcvr-debug.keystore --ks-pass pass:android --key-pass pass:android --out vcvr-bridge.apk build/aligned.apk
+# Sign with your own private key (VCVR_BRIDGE_KEYSTORE, kept off GitHub). The committed debug key is public: anyone can
+# sign an update that installs over this app and inherits its accessibility, screen-capture and Shizuku grants.
+if [ -n "${VCVR_BRIDGE_KEYSTORE:-}" ]; then
+  "$APKSIGNER" sign --ks "$VCVR_BRIDGE_KEYSTORE" --ks-pass env:VCVR_BRIDGE_KS_PW --key-pass env:VCVR_BRIDGE_KS_PW --out vcvr-bridge.apk build/aligned.apk
+else
+  echo "WARNING: signing with the PUBLIC debug key in the repo; set VCVR_BRIDGE_KEYSTORE (see SECURITY.md)" >&2
+  "$APKSIGNER" sign --ks ../stream/vcvr-debug.keystore --ks-pass pass:android --key-pass pass:android --out vcvr-bridge.apk build/aligned.apk
+fi
 "$APKSIGNER" verify vcvr-bridge.apk
 echo "built $(pwd)/vcvr-bridge.apk ($(du -h vcvr-bridge.apk | cut -f1))"

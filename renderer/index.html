@@ -117,6 +117,9 @@ const DEF = {}; SCHEMA.forEach(s => DEF[s[0]] = s[5]);
 if (!LOCAL) DEF.sbs = 2; // standalone link: cross-eye 3D you can check on any screen
 let S = Object.assign({}, DEF);
 try { Object.assign(S, JSON.parse(lsGet(LS_KEY) || '{}')); } catch (e) {}
+// stored values are clamped again on load: a bad value saved once (e.g. NaN stored as null) must not survive a restart
+for (const [k, , mn, mx] of SCHEMA) { const v = +S[k]; S[k] = (S[k] === null || S[k] === '' || !Number.isFinite(v)) ? DEF[k] : Math.min(mx, Math.max(mn, v)); }
+for (const k of Object.keys(S)) if (!(k in DEF)) delete S[k];
 function save() { lsSet(LS_KEY, JSON.stringify(S)); }
 const sliderEls = {};
 (function buildSliders() {
@@ -133,7 +136,8 @@ const sliderEls = {};
   }
 })();
 function setKey(k, v, fromUI) {
-  if (!(k in DEF)) return;
+  if (!Object.prototype.hasOwnProperty.call(DEF, k)) return;
+  v = +v; if (!Number.isFinite(v)) return;          // non-numbers used to slip past the clamp as NaN
   const sch = SCHEMA.find(s => s[0] === k); v = Math.min(sch[3], Math.max(sch[2], v));
   S[k] = v; save();
   const [inp, out, st] = sliderEls[k];
@@ -153,9 +157,21 @@ setInterval(showStatus, 500);
 
 // ------------------------------------------------------------------ websocket to psvrd
 let ws = null, pose = null, poseT = 0;
+// ?ws= lets a page on another screen use the phone's psvrd. Only local-network hosts: the socket can move the view
+// (pose) and every setting, so a link must not be able to hand it to a server on the internet.
+function wsAllowed(u) {
+  try {
+    const x = new URL(u); if (x.protocol !== 'ws:' && x.protocol !== 'wss:') return false;
+    const h = x.hostname; if (h === 'localhost') return true;
+    const m = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/); if (!m) return false;
+    const [a, b] = [+m[1], +m[2]];
+    return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+  } catch (e) { return false; }
+}
 function wsSend(m) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); }
 function wsConnect() {
-  const qp = new URLSearchParams(location.search).get('ws');
+  let qp = new URLSearchParams(location.search).get('ws');
+  if (qp && !wsAllowed(qp)) { st.ws = 'refused ?ws= (only this phone or a local-network psvrd)'; return; }
   const url = qp || ((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
   if (!qp && !location.host) { st.ws = 'n/a (open via psvrd)'; return; }
   try { ws = new WebSocket(url); } catch (e) { st.ws = 'error'; return; }
@@ -628,8 +644,13 @@ function screenGeom() {
 
 // ------------------------------------------------------------------ frame loop
 let screenYaw = 0, lastT = performance.now(), frames = 0, fpsT = performance.now();
+// Flash-safety governor: whatever sets brightness (slider, socket, preset), the light reaching the eyes changes at
+// most BRIGHT_SLEW per second, so it can't flicker. Broadcast guidance limits large-area flashes to 3 per second.
+const BRIGHT_SLEW = 0.6; let brightOut = S.bright, lastFrameT = 0;
 function frame(now) {
   requestAnimationFrame(frame);
+  { const dt = lastFrameT ? Math.min(0.1, (now - lastFrameT) / 1000) : 0; lastFrameT = now;
+    const d = S.bright - brightOut, lim = BRIGHT_SLEW * dt; brightOut += Math.max(-lim, Math.min(lim, d)); }
   const dt = Math.min(0.1, (now - lastT) / 1000); lastT = now;
   // source
   let el = null;
@@ -690,7 +711,7 @@ function frame(now) {
   gl.uniform1f(u.dist, S.dist); gl.uniform1f(u.cylR, gm.R); gl.uniform1f(u.arcHalf, gm.arcHalf); gl.uniform1f(u.scrH, gm.scrH);
   gl.uniform1f(u.imgAspect, srcH / srcW);
   gl.uniform1f(u.depthK, haveSrc ? S.depth : 0); gl.uniform1f(u.conv, S.conv); gl.uniform1f(u.hud, S.hud);
-  gl.uniform1f(u.ambient, S.ambient); gl.uniform1f(u.floorK, S.floor); gl.uniform1f(u.grid, S.grid); gl.uniform1f(u.bright, S.bright);
+  gl.uniform1f(u.ambient, S.ambient); gl.uniform1f(u.floorK, S.floor); gl.uniform1f(u.grid, S.grid); gl.uniform1f(u.bright, brightOut);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   frames++; if (now - fpsT > 1000) { st.fps = frames; frames = 0; fpsT = now; }
 }
